@@ -1555,3 +1555,165 @@ fn test_freeze_preserves_unit_retirement_guard() {
         Err(Ok(RegistryError::UnitRetired))
     );
 }
+
+#[test]
+fn test_brand_action_proposal_expiration_blocks_approval() {
+    use crate::types::{BrandAction, BrandAdminConfig, BRAND_ACTION_EXPIRY_SECS};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let new_center = Address::generate(&f.env);
+    f.client.configure_brand_admins(
+        &f.brand,
+        &BrandAdminConfig {
+            admins: Vec::from_array(&f.env, [f.brand.clone(), f.alice.clone()]),
+            threshold: 2,
+        },
+    );
+
+    let proposed_at = f.env.ledger().timestamp();
+    let proposal_id = f.client.propose_brand_action(
+        &f.brand,
+        &f.brand,
+        &BrandAction::RegisterServiceCenter(new_center.clone()),
+    );
+    let proposal = f.client.get_brand_action(&f.brand, &proposal_id).unwrap();
+    assert_eq!(proposal.expires_at, proposed_at + BRAND_ACTION_EXPIRY_SECS);
+    assert!(!proposal.cancelled);
+    assert!(!proposal.executed);
+
+    f.env
+        .ledger()
+        .with_mut(|li| li.timestamp = proposal.expires_at + 1);
+    assert_eq!(
+        f.client
+            .try_approve_brand_action(&f.alice, &f.brand, &proposal_id),
+        Err(Ok(RegistryError::BrandActionExpired))
+    );
+    let proposal = f.client.get_brand_action(&f.brand, &proposal_id).unwrap();
+    assert!(!proposal.executed);
+    assert!(!f.client.is_service_center(&f.brand, &new_center));
+}
+
+#[test]
+fn test_brand_action_cancellation_blocks_approval_and_emits_event() {
+    use crate::{
+        events::BrandActionCancelled,
+        types::{BrandAction, BrandAdminConfig},
+    };
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let new_center = Address::generate(&f.env);
+    f.client.configure_brand_admins(
+        &f.brand,
+        &BrandAdminConfig {
+            admins: Vec::from_array(&f.env, [f.brand.clone(), f.alice.clone()]),
+            threshold: 2,
+        },
+    );
+    let proposal_id = f.client.propose_brand_action(
+        &f.brand,
+        &f.brand,
+        &BrandAction::RegisterServiceCenter(new_center.clone()),
+    );
+
+    assert_eq!(
+        f.client
+            .try_cancel_brand_action(&f.alice, &f.brand, &proposal_id),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+    f.client
+        .cancel_brand_action(&f.brand, &f.brand, &proposal_id);
+    assert_eq!(
+        f.env.events().all(),
+        [BrandActionCancelled {
+            brand: f.brand.clone(),
+            proposal_id,
+            caller: f.brand.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert!(
+        f.client
+            .get_brand_action(&f.brand, &proposal_id)
+            .unwrap()
+            .cancelled
+    );
+    assert_eq!(
+        f.client
+            .try_approve_brand_action(&f.alice, &f.brand, &proposal_id),
+        Err(Ok(RegistryError::BrandActionCancelled))
+    );
+    assert!(!f.client.is_service_center(&f.brand, &new_center));
+}
+
+#[test]
+fn test_storage_fast_paths_and_budget() {
+    use soroban_sdk::{Map, Symbol, TryFromVal, Val};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("FAST-PATH-BATCH");
+    let (root, units) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+
+    f.env.cost_estimate().budget().reset_unlimited();
+    let typed_batch = f.client.get_batch(&f.brand, &batch_id).unwrap();
+    let typed_cpu = f.env.cost_estimate().budget().cpu_instruction_cost();
+    f.env.as_contract(&f.contract_id, || {
+        let value: Val = typed_batch.into_val(&f.env);
+        let mut fields = Map::<Symbol, Val>::try_from_val(&f.env, &value).unwrap();
+        let _ = fields.remove(Symbol::new(&f.env, "expires_at"));
+        let _ = fields.remove(Symbol::new(&f.env, "status"));
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Batch(f.brand.clone(), batch_id.clone()), &fields);
+    });
+    f.env.cost_estimate().budget().reset_unlimited();
+    let legacy_batch = f.client.get_batch(&f.brand, &batch_id).unwrap();
+    let legacy_cpu = f.env.cost_estimate().budget().cpu_instruction_cost();
+    assert_eq!(legacy_batch.expires_at, None);
+    assert_eq!(legacy_batch.status, crate::types::BatchStatus::Active);
+    // Budget assertion: typed deserialization skips constructing Map<Symbol, Val>,
+    // probing six symbols, and re-encoding the entry before decoding it again.
+    assert!(
+        typed_cpu < legacy_cpu,
+        "typed path {typed_cpu} should cost fewer CPU instructions than legacy path {legacy_cpu}"
+    );
+
+    let unit_id = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    f.env.cost_estimate().budget().reset_unlimited();
+    let typed_unit = f.env.as_contract(&f.contract_id, || {
+        crate::storage::get_unit(&f.env, &unit_id).unwrap()
+    });
+    let typed_unit_cpu = f.env.cost_estimate().budget().cpu_instruction_cost();
+    f.env.as_contract(&f.contract_id, || {
+        let value: Val = typed_unit.into_val(&f.env);
+        let mut fields = Map::<Symbol, Val>::try_from_val(&f.env, &value).unwrap();
+        let _ = fields.remove(Symbol::new(&f.env, "last_transferred_at"));
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Unit(unit_id.clone()), &fields);
+    });
+    f.env.cost_estimate().budget().reset_unlimited();
+    let legacy_unit = f.env.as_contract(&f.contract_id, || {
+        crate::storage::get_unit(&f.env, &unit_id).unwrap()
+    });
+    let legacy_unit_cpu = f.env.cost_estimate().budget().cpu_instruction_cost();
+    assert_eq!(legacy_unit.last_transferred_at, 0);
+    assert!(
+        typed_unit_cpu < legacy_unit_cpu,
+        "typed unit path {typed_unit_cpu} should cost fewer CPU instructions than legacy path {legacy_unit_cpu}"
+    );
+}

@@ -26,6 +26,16 @@ pub struct BrandActionExecuted {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandActionCancelled {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub proposal_id: u32,
+    pub caller: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrandRegistered {
     #[topic]
     pub brand: Address,

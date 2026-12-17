@@ -3,7 +3,10 @@ extern crate std;
 use super::*;
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use sha2::{Digest, Sha256};
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::{
+    events::Event,
+    testutils::{Address as _, Events as _, Ledger as _},
+};
 
 fn generate_p256_keypair(env: &Env, seed_byte: u8) -> (SigningKey, BytesN<65>) {
     let mut secret_bytes = [seed_byte; 32];
@@ -525,4 +528,176 @@ fn test_nonce_replay_rejects_assertion_with_multiple_nonce_challenges() {
         Err(Ok(AccountError::ChallengeMismatch))
     );
     assert_eq!(client.get_nonce(), 0);
+}
+
+#[test]
+fn test_self_recovery_signer_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_key, public_key) = generate_p256_keypair(&env, 39);
+    let credential_id = Bytes::from_slice(&env, b"self-recovery-check");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (
+            credential_id.clone(),
+            public_key.clone(),
+            Option::<Address>::None,
+        ),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    assert_eq!(
+        client.try_set_recovery_signer(&Some(contract_id.clone())),
+        Err(Ok(AccountError::InvalidRecoverySigner))
+    );
+
+    let rejected_id = Address::generate(&env);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register_at(
+            &rejected_id,
+            PasskeyAccountContract,
+            (credential_id, public_key, Some(rejected_id.clone())),
+        );
+    }));
+    assert!(rejected.is_err());
+}
+
+#[test]
+fn test_passkey_and_recovery_events() {
+    use crate::events::{PasskeyAdded, PasskeyRemoved, RecoveryAuthUsed, RecoverySignerUpdated};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_key1, public_key1) = generate_p256_keypair(&env, 40);
+    let (_key2, public_key2) = generate_p256_keypair(&env, 41);
+    let credential1 = Bytes::from_slice(&env, b"event-credential-1");
+    let credential2 = Bytes::from_slice(&env, b"event-credential-2");
+    let recovery = Address::generate(&env);
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential1, public_key1, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+
+    client.set_recovery_signer(&Some(recovery.clone()));
+    assert_eq!(
+        env.events().all(),
+        [RecoverySignerUpdated {
+            recovery_signer: Some(recovery.clone()),
+        }
+        .to_xdr(&env, &contract_id)]
+    );
+
+    client.add_passkey(&credential2, &public_key2);
+    assert_eq!(
+        env.events().all(),
+        [PasskeyAdded {
+            credential_id: credential2.clone(),
+            public_key: public_key2,
+        }
+        .to_xdr(&env, &contract_id)]
+    );
+
+    client.remove_passkey(&credential2);
+    assert_eq!(
+        env.events().all(),
+        [PasskeyRemoved {
+            credential_id: credential2,
+        }
+        .to_xdr(&env, &contract_id)]
+    );
+
+    let payload = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"recovery-event-payload"));
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            PasskeyAccountContract::__check_auth(
+                env.clone(),
+                payload,
+                AccountSignature::Recovery,
+                Vec::new(&env),
+            ),
+            Ok(())
+        );
+    });
+    let events = env.events().all();
+    assert_eq!(
+        events.events().last(),
+        Some(
+            &RecoveryAuthUsed {
+                recovery_signer: recovery,
+            }
+            .to_xdr(&env, &contract_id)
+        )
+    );
+}
+
+#[test]
+fn test_time_locked_recovery_flow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
+    let (_old_key, old_public_key) = generate_p256_keypair(&env, 42);
+    let (_new_key, new_public_key) = generate_p256_keypair(&env, 43);
+    let old_credential = Bytes::from_slice(&env, b"old-recovery-credential");
+    let new_credential = Bytes::from_slice(&env, b"new-recovery-credential");
+    let recovery = Address::generate(&env);
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (
+            old_credential.clone(),
+            old_public_key.clone(),
+            Some(recovery),
+        ),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.get_recovery_delay_secs(),
+        DEFAULT_RECOVERY_DELAY_SECS
+    );
+    client.set_recovery_delay_secs(&100);
+    assert_eq!(client.get_recovery_delay_secs(), 100);
+
+    let initiated_at = env.ledger().timestamp();
+    client.initiate_recovery(&new_credential, &new_public_key);
+    let pending = client.get_pending_recovery().unwrap();
+    assert_eq!(pending.new_credential_id, new_credential);
+    assert_eq!(pending.new_public_key, new_public_key);
+    assert_eq!(pending.execute_after, initiated_at + 100);
+
+    assert_eq!(
+        client.try_execute_recovery(),
+        Err(Ok(AccountError::RecoveryDelayNotElapsed))
+    );
+    env.ledger()
+        .with_mut(|li| li.timestamp = pending.execute_after - 1);
+    assert_eq!(
+        client.try_execute_recovery(),
+        Err(Ok(AccountError::RecoveryDelayNotElapsed))
+    );
+
+    env.set_auths(&[]);
+    assert!(client.try_cancel_recovery().is_err());
+    env.mock_all_auths();
+    client.cancel_recovery();
+    assert!(env
+        .auths()
+        .iter()
+        .any(|(address, _)| address == &contract_id));
+    assert_eq!(client.get_pending_recovery(), None);
+    assert_eq!(client.get_passkey(&new_credential), None);
+
+    client.initiate_recovery(&new_credential, &new_public_key);
+    let pending = client.get_pending_recovery().unwrap();
+    env.ledger()
+        .with_mut(|li| li.timestamp = pending.execute_after);
+    client.execute_recovery();
+    assert_eq!(client.get_pending_recovery(), None);
+    assert_eq!(client.get_passkey(&new_credential), Some(new_public_key));
+    assert_eq!(client.get_passkey(&old_credential), Some(old_public_key));
+    assert_eq!(
+        client.try_execute_recovery(),
+        Err(Ok(AccountError::RecoveryNotPending))
+    );
 }

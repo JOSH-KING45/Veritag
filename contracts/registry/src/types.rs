@@ -13,6 +13,9 @@ pub const MAX_WARRANTY_MONTHS: u32 = 120;
 /// Minimum cooldown period (in seconds) required between consecutive unit transfers.
 pub const TRANSFER_COOLDOWN_SECONDS: u64 = 24 * 60 * 60;
 
+/// Maximum lifetime of a pending brand governance proposal (7 days).
+pub const BRAND_ACTION_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -45,6 +48,8 @@ pub enum RegistryError {
     WarrantyLimitReached = 26,
     TransferLimitReached = 27,
     TransferCooldownActive = 28,
+    BrandActionExpired = 29,
+    BrandActionCancelled = 30,
 }
 
 #[contracttype]
@@ -94,6 +99,8 @@ pub struct BrandActionProposal {
     pub approvals: Vec<Address>,
     pub admin_generation: u32,
     pub executed: bool,
+    pub expires_at: u64,
+    pub cancelled: bool,
 }
 
 #[contracttype]

@@ -9,16 +9,16 @@ use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, V
 
 use crate::events::{
     BatchCommitted, BatchFrozen, BatchRecalled, BatchTransferLimitUpdated, BatchUnfrozen,
-    BrandActionExecuted, BrandActionProposed, BrandRegistered, BrandVerified, ClaimFiled,
-    ClaimResolved, DuplicateAttempt, ServiceCenterRegistered, ServiceCenterRevoked,
+    BrandActionCancelled, BrandActionExecuted, BrandActionProposed, BrandRegistered, BrandVerified,
+    ClaimFiled, ClaimResolved, DuplicateAttempt, ServiceCenterRegistered, ServiceCenterRevoked,
     ServiceCenterTierUpdated, TransferCancelled, TransferOffered, UnitActivated, UnitFlagged,
     UnitRetired, UnitTransferred, WarrantyExtended,
 };
 use crate::types::{
     Batch, BatchStatus, Brand, BrandAction, BrandActionProposal, BrandAdminConfig, Claim,
     ClaimOutcome, Config, RecallInfo, RegistryError, ServiceCenter, TransferOffer, Unit,
-    UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
-    MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH, TRANSFER_COOLDOWN_SECONDS,
+    UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus, BRAND_ACTION_EXPIRY_SECS,
+    DEFAULT_MAX_CLAIMS_PER_UNIT, MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH, TRANSFER_COOLDOWN_SECONDS,
 };
 
 const MAX_DOMAIN_LEN: u32 = 253;
@@ -163,6 +163,11 @@ impl VeritagRegistry {
         let mut record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
         Self::require_brand_voter(&record, &caller)?;
         Self::validate_brand_action(&env, &brand, &record, &action)?;
+        let expires_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(BRAND_ACTION_EXPIRY_SECS)
+            .ok_or(RegistryError::InvalidInput)?;
         let proposal_id = record.next_action_id;
         record.next_action_id = proposal_id
             .checked_add(1)
@@ -174,6 +179,8 @@ impl VeritagRegistry {
             approvals: Vec::from_array(&env, [caller.clone()]),
             admin_generation: record.admin_generation,
             executed: false,
+            expires_at,
+            cancelled: false,
         };
         BrandActionProposed {
             brand: brand.clone(),
@@ -207,6 +214,12 @@ impl VeritagRegistry {
         {
             return Err(RegistryError::NotAuthorized);
         }
+        if proposal.cancelled {
+            return Err(RegistryError::BrandActionCancelled);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(RegistryError::BrandActionExpired);
+        }
         proposal.approvals.push_back(caller);
         if proposal.approvals.len() >= record.admin_config.threshold {
             Self::validate_brand_action(&env, &brand, &record, &proposal.action)?;
@@ -216,6 +229,40 @@ impl VeritagRegistry {
         storage::set_brand_action(&env, &brand, proposal_id, &proposal);
         storage::extend_instance_ttl(&env);
         Ok(proposal.executed)
+    }
+
+    /// Cancels a pending governance proposal before it can be approved or executed.
+    pub fn cancel_brand_action(
+        env: Env,
+        caller: Address,
+        brand: Address,
+        proposal_id: u32,
+    ) -> Result<(), RegistryError> {
+        let record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        let mut proposal = storage::get_brand_action(&env, &brand, proposal_id)
+            .ok_or(RegistryError::InvalidInput)?;
+        if proposal.executed {
+            return Err(RegistryError::NotAuthorized);
+        }
+        if proposal.cancelled {
+            return Err(RegistryError::BrandActionCancelled);
+        }
+        let is_proposal_caller = caller == proposal.caller;
+        let is_single_brand_admin = record.admin_config.threshold == 1 && caller == record.admin;
+        if !is_proposal_caller && !is_single_brand_admin {
+            return Err(RegistryError::NotAuthorized);
+        }
+        caller.require_auth();
+        proposal.cancelled = true;
+        storage::set_brand_action(&env, &brand, proposal_id, &proposal);
+        storage::extend_instance_ttl(&env);
+        BrandActionCancelled {
+            brand,
+            proposal_id,
+            caller,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     pub fn get_brand_admin_config(env: Env, brand: Address) -> Option<BrandAdminConfig> {
@@ -1361,6 +1408,12 @@ impl VeritagRegistry {
     ) -> Result<(), RegistryError> {
         if proposal.executed || proposal.approvals.len() < record.admin_config.threshold {
             return Err(RegistryError::NotAuthorized);
+        }
+        if proposal.cancelled {
+            return Err(RegistryError::BrandActionCancelled);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(RegistryError::BrandActionExpired);
         }
         match &proposal.action {
             BrandAction::FreezeBatch(batch_id) => {

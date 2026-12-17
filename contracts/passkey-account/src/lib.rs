@@ -1,11 +1,18 @@
 #![no_std]
 
+pub mod events;
+
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
     contract, contracterror, contractimpl, contracttype,
     crypto::Hash,
     Address, Bytes, BytesN, Env, Vec,
 };
+
+use crate::events::{PasskeyAdded, PasskeyRemoved, RecoveryAuthUsed, RecoverySignerUpdated};
+
+/// Default delay before a pending recovery can replace a passkey (48 hours).
+pub const DEFAULT_RECOVERY_DELAY_SECS: u64 = 172_800;
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
@@ -25,6 +32,11 @@ pub enum AccountError {
     CannotRemoveLastAuthMethod = 6,
     InvalidPublicKey = 7,
     NonceExhausted = 8,
+    InvalidRecoverySigner = 9,
+    RecoveryAlreadyPending = 10,
+    RecoveryNotPending = 11,
+    RecoveryDelayNotElapsed = 12,
+    InvalidRecoveryDelay = 13,
 }
 
 #[contracttype]
@@ -46,10 +58,20 @@ pub enum AccountSignature {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingRecovery {
+    pub new_credential_id: Bytes,
+    pub new_public_key: BytesN<65>,
+    pub execute_after: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     Passkey(Bytes),
     PasskeyCount,
     RecoverySigner,
+    RecoveryDelaySecs,
+    PendingRecovery,
     Nonce,
 }
 
@@ -151,6 +173,10 @@ impl PasskeyAccountContract {
         public_key: BytesN<65>,
         recovery: Option<Address>,
     ) {
+        let contract_address = env.current_contract_address();
+        if recovery.as_ref() == Some(&contract_address) {
+            env.panic_with_error(AccountError::InvalidRecoverySigner);
+        }
         if public_key.get(0) != Some(0x04) {
             panic!("invalid uncompressed SEC1 public key prefix");
         }
@@ -159,6 +185,9 @@ impl PasskeyAccountContract {
             .set(&DataKey::Passkey(credential_id), &public_key);
         env.storage().instance().set(&DataKey::PasskeyCount, &1u32);
         env.storage().instance().set(&DataKey::Nonce, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::RecoveryDelaySecs, &DEFAULT_RECOVERY_DELAY_SECS);
         if let Some(rec) = recovery {
             env.storage().instance().set(&DataKey::RecoverySigner, &rec);
         }
@@ -176,28 +205,21 @@ impl PasskeyAccountContract {
         if public_key.get(0) != Some(0x04) {
             return Err(AccountError::InvalidPublicKey);
         }
-        let key = DataKey::Passkey(credential_id);
-        let is_new = !env.storage().instance().has(&key);
-        env.storage().instance().set(&key, &public_key);
-        if is_new {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::PasskeyCount)
-                .unwrap_or(0);
-            env.storage()
-                .instance()
-                .set(&DataKey::PasskeyCount, &(count + 1));
-        }
+        Self::insert_passkey(&env, &credential_id, &public_key);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        PasskeyAdded {
+            credential_id,
+            public_key,
+        }
+        .publish(&env);
         Ok(())
     }
 
     pub fn remove_passkey(env: Env, credential_id: Bytes) -> Result<(), AccountError> {
         env.current_contract_address().require_auth();
-        let key = DataKey::Passkey(credential_id);
+        let key = DataKey::Passkey(credential_id.clone());
         if !env.storage().instance().has(&key) {
             return Err(AccountError::UnknownCredential);
         }
@@ -217,11 +239,16 @@ impl PasskeyAccountContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        PasskeyRemoved { credential_id }.publish(&env);
         Ok(())
     }
 
     pub fn set_recovery_signer(env: Env, recovery: Option<Address>) -> Result<(), AccountError> {
         env.current_contract_address().require_auth();
+        let contract_address = env.current_contract_address();
+        if recovery.as_ref() == Some(&contract_address) {
+            return Err(AccountError::InvalidRecoverySigner);
+        }
         let count: u32 = env
             .storage()
             .instance()
@@ -230,17 +257,128 @@ impl PasskeyAccountContract {
         if recovery.is_none() && count == 0 {
             return Err(AccountError::CannotRemoveLastAuthMethod);
         }
-        match recovery {
-            Some(addr) => env
-                .storage()
-                .instance()
-                .set(&DataKey::RecoverySigner, &addr),
+        match &recovery {
+            Some(addr) => env.storage().instance().set(&DataKey::RecoverySigner, addr),
             None => env.storage().instance().remove(&DataKey::RecoverySigner),
         }
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        RecoverySignerUpdated {
+            recovery_signer: recovery,
+        }
+        .publish(&env);
         Ok(())
+    }
+
+    /// Starts a time-locked recovery that replaces the wallet's recovery credential.
+    pub fn initiate_recovery(
+        env: Env,
+        new_credential_id: Bytes,
+        new_public_key: BytesN<65>,
+    ) -> Result<(), AccountError> {
+        let recovery: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::RecoverySigner)
+            .ok_or(AccountError::RecoveryNotConfigured)?;
+        if recovery == env.current_contract_address() {
+            return Err(AccountError::InvalidRecoverySigner);
+        }
+        recovery.require_auth();
+        if new_public_key.get(0) != Some(0x04) {
+            return Err(AccountError::InvalidPublicKey);
+        }
+        if env.storage().instance().has(&DataKey::PendingRecovery) {
+            return Err(AccountError::RecoveryAlreadyPending);
+        }
+        let delay_secs = Self::get_recovery_delay_secs(env.clone());
+        let execute_after = env
+            .ledger()
+            .timestamp()
+            .checked_add(delay_secs)
+            .ok_or(AccountError::InvalidRecoveryDelay)?;
+        let pending = PendingRecovery {
+            new_credential_id,
+            new_public_key,
+            execute_after,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingRecovery, &pending);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// Cancels a pending recovery. The active passkey authorizes this call for the account.
+    pub fn cancel_recovery(env: Env) -> Result<(), AccountError> {
+        env.current_contract_address().require_auth();
+        if !env.storage().instance().has(&DataKey::PendingRecovery) {
+            return Err(AccountError::RecoveryNotPending);
+        }
+        env.storage().instance().remove(&DataKey::PendingRecovery);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// Executes a pending recovery once its timelock has elapsed.
+    pub fn execute_recovery(env: Env) -> Result<(), AccountError> {
+        let pending: PendingRecovery = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingRecovery)
+            .ok_or(AccountError::RecoveryNotPending)?;
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(AccountError::RecoveryDelayNotElapsed);
+        }
+        if pending.new_public_key.get(0) != Some(0x04) {
+            return Err(AccountError::InvalidPublicKey);
+        }
+        Self::insert_passkey(&env, &pending.new_credential_id, &pending.new_public_key);
+        env.storage().instance().remove(&DataKey::PendingRecovery);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        PasskeyAdded {
+            credential_id: pending.new_credential_id,
+            public_key: pending.new_public_key,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn set_recovery_delay_secs(env: Env, delay_secs: u64) -> Result<(), AccountError> {
+        env.current_contract_address().require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::RecoveryDelaySecs, &delay_secs);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    pub fn set_recovery_delay(env: Env, delay_secs: u64) -> Result<(), AccountError> {
+        Self::set_recovery_delay_secs(env, delay_secs)
+    }
+
+    pub fn get_recovery_delay_secs(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RecoveryDelaySecs)
+            .unwrap_or(DEFAULT_RECOVERY_DELAY_SECS)
+    }
+
+    pub fn get_recovery_delay(env: Env) -> u64 {
+        Self::get_recovery_delay_secs(env)
+    }
+
+    pub fn get_pending_recovery(env: Env) -> Option<PendingRecovery> {
+        env.storage().instance().get(&DataKey::PendingRecovery)
     }
 
     pub fn get_passkey(env: Env, credential_id: Bytes) -> Option<BytesN<65>> {
@@ -264,6 +402,24 @@ impl PasskeyAccountContract {
     /// WebAuthn clients use SHA256(signature_payload || nonce.to_be_bytes()) as the challenge.
     pub fn get_nonce(env: Env) -> u64 {
         env.storage().instance().get(&DataKey::Nonce).unwrap_or(0)
+    }
+}
+
+impl PasskeyAccountContract {
+    fn insert_passkey(env: &Env, credential_id: &Bytes, public_key: &BytesN<65>) {
+        let key = DataKey::Passkey(credential_id.clone());
+        let is_new = !env.storage().instance().has(&key);
+        env.storage().instance().set(&key, public_key);
+        if is_new {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::PasskeyCount)
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&DataKey::PasskeyCount, &(count + 1));
+        }
     }
 }
 
@@ -292,7 +448,14 @@ impl CustomAccountInterface for PasskeyAccountContract {
                     .instance()
                     .get(&DataKey::RecoverySigner)
                     .ok_or(AccountError::RecoveryNotConfigured)?;
+                if recovery == env.current_contract_address() {
+                    return Err(AccountError::InvalidRecoverySigner);
+                }
                 recovery.require_auth();
+                RecoveryAuthUsed {
+                    recovery_signer: recovery,
+                }
+                .publish(&env);
             }
             AccountSignature::WebAuthn(cred) => {
                 let public_key: BytesN<65> = env
